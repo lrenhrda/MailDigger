@@ -1,0 +1,24 @@
+[package]
+name = "maildigger"
+version = "0.1.0"
+edition = "2024"
+description = "Fast TUI browser, full-text searcher, and .eml exporter for large .mbox files"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+mail-parser = "0.11"
+ratatui = "0.29"
+rusqlite = { version = "0.33", features = ["bundled"] }
+crossbeam-channel = "0.5"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

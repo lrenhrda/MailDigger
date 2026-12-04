@@ -1,0 +1,8 @@
+/target/
+/exported_emails/
+*.mbox
+*.eml
+*.maildigger.db
+*.maildigger.db.tmp
+*.maildigger.db-wal
+*.maildigger.db-shm
