@@ -6,7 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -76,6 +79,16 @@ struct StatusFlash {
     expires_at: Instant,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PaneAreas {
+    top_bar: Rect,
+    list_pane: Rect,
+    list_inner: Rect,
+    thread_msgs_pane: Option<Rect>,
+    thread_msgs_inner: Option<Rect>,
+    preview_pane: Rect,
+}
+
 struct App {
     mbox_path: PathBuf,
     mbox_file: File,
@@ -96,10 +109,12 @@ struct App {
     threads: Vec<ThreadSummary>,
     flat_messages: Vec<MessageSummary>,
     list_index: usize, // index inside current page
+    list_state: ListState,
 
     // Messages inside currently selected thread (Threads mode)
     thread_messages: Vec<MessageSummary>,
     thread_msg_index: usize,
+    thread_msg_state: ListState,
 
     // Cached preview of the currently selected message
     loaded_msg_id: Option<i64>,
@@ -107,6 +122,7 @@ struct App {
     preview_scroll: u16,
     show_raw: bool,
 
+    pane_areas: PaneAreas,
     export_modal: Option<ExportModal>,
     status: Option<StatusFlash>,
     should_quit: bool,
@@ -131,12 +147,15 @@ impl App {
             threads: Vec::new(),
             flat_messages: Vec::new(),
             list_index: 0,
+            list_state: ListState::default(),
             thread_messages: Vec::new(),
             thread_msg_index: 0,
+            thread_msg_state: ListState::default(),
             loaded_msg_id: None,
             loaded_email: None,
             preview_scroll: 0,
             show_raw: false,
+            pane_areas: PaneAreas::default(),
             export_modal: None,
             status: None,
             should_quit: false,
@@ -194,11 +213,13 @@ impl App {
         } else {
             select_in_page.min(len - 1)
         };
+        self.list_state = ListState::default();
         self.refresh_selection()
     }
 
     fn refresh_selection(&mut self) -> Result<()> {
         self.preview_scroll = 0;
+        self.thread_msg_state = ListState::default();
         match self.view_mode {
             ViewMode::Threads => {
                 if let Some(t) = self.threads.get(self.list_index) {
@@ -631,6 +652,108 @@ impl App {
         }
         Ok(())
     }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        let col = mouse.column;
+        let row = mouse.row;
+
+        match self.input_mode {
+            InputMode::Help => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.input_mode = InputMode::Normal;
+                }
+                return Ok(());
+            }
+            InputMode::Export => return Ok(()),
+            InputMode::Search => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                    && !rect_contains(self.pane_areas.top_bar, col, row)
+                {
+                    self.search_input = self.active_query.clone();
+                    self.input_mode = InputMode::Normal;
+                } else {
+                    return Ok(());
+                }
+            }
+            InputMode::Normal => {}
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.pane_areas.top_bar, col, row) {
+                    self.search_input = self.active_query.clone();
+                    self.input_mode = InputMode::Search;
+                } else if rect_contains(self.pane_areas.list_pane, col, row) {
+                    self.focus = FocusPane::List;
+                    let inner = self.pane_areas.list_inner;
+                    if rect_contains(inner, col, row) {
+                        let clicked =
+                            self.list_state.offset() + ((row - inner.y) / 2) as usize;
+                        if clicked < self.page_len() && clicked != self.list_index {
+                            self.list_index = clicked;
+                            self.refresh_selection()?;
+                        }
+                    }
+                } else if self
+                    .pane_areas
+                    .thread_msgs_pane
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.focus = FocusPane::ThreadMessages;
+                    if let Some(inner) = self.pane_areas.thread_msgs_inner {
+                        if rect_contains(inner, col, row) {
+                            let clicked =
+                                self.thread_msg_state.offset() + (row - inner.y) as usize;
+                            if clicked < self.thread_messages.len()
+                                && clicked != self.thread_msg_index
+                            {
+                                self.thread_msg_index = clicked;
+                                self.preview_scroll = 0;
+                                self.ensure_preview_loaded()?;
+                            }
+                        }
+                    }
+                } else if rect_contains(self.pane_areas.preview_pane, col, row) {
+                    self.focus = FocusPane::Preview;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if rect_contains(self.pane_areas.list_pane, col, row) {
+                    self.move_list_by(-2)?;
+                } else if self
+                    .pane_areas
+                    .thread_msgs_pane
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.step_thread_message(-1)?;
+                } else if rect_contains(self.pane_areas.preview_pane, col, row) {
+                    self.preview_scroll = self.preview_scroll.saturating_sub(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if rect_contains(self.pane_areas.list_pane, col, row) {
+                    self.move_list_by(2)?;
+                } else if self
+                    .pane_areas
+                    .thread_msgs_pane
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.step_thread_message(1)?;
+                } else if rect_contains(self.pane_areas.preview_pane, col, row) {
+                    self.preview_scroll = self.preview_scroll.saturating_add(3);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
 }
 
 /// Runs the indexing pipeline with a live `ratatui` progress screen, then launches the interactive browser.
@@ -642,7 +765,7 @@ pub fn run_tui(
 ) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -655,11 +778,13 @@ pub fn run_tui(
         let mut app = App::new(mbox_path, index, default_export_dir)?;
 
         loop {
-            terminal.draw(|f| draw_app(f, &app))?;
+            terminal.draw(|f| draw_app(f, &mut app))?;
 
             if event::poll(Duration::from_millis(120))? {
-                if let Event::Key(key) = event::read()? {
-                    app.handle_key(key)?;
+                match event::read()? {
+                    Event::Key(key) => app.handle_key(key)?,
+                    Event::Mouse(mouse) => app.handle_mouse(mouse)?,
+                    _ => {}
                 }
             }
             if app.should_quit {
@@ -670,7 +795,11 @@ pub fn run_tui(
     })();
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     result
@@ -805,7 +934,7 @@ fn draw_indexing_screen(
     );
 }
 
-fn draw_app(f: &mut Frame<'_>, app: &App) {
+fn draw_app(f: &mut Frame<'_>, app: &mut App) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -815,6 +944,7 @@ fn draw_app(f: &mut Frame<'_>, app: &App) {
         ])
         .split(f.area());
 
+    app.pane_areas.top_bar = root[0];
     draw_top_bar(f, app, root[0]);
 
     let main_panes = Layout::default()
@@ -921,7 +1051,7 @@ fn draw_top_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(widget, area);
 }
 
-fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_list_pane(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     let is_focused = app.focus == FocusPane::List && app.input_mode == InputMode::Normal;
     let border_style = if is_focused {
         Style::default().fg(Color::Cyan)
@@ -947,6 +1077,13 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
             format_count(app.total_matches as u64)
         ),
     };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    app.pane_areas.list_pane = area;
+    app.pane_areas.list_inner = block.inner(area);
 
     let inner_width = area.width.saturating_sub(4) as usize;
 
@@ -1025,23 +1162,13 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
     if items.is_empty() {
         let empty = Paragraph::new("\n  No matching emails found.\n  Press / to search or Esc to clear filter.")
             .style(Style::default().fg(Color::DarkGray))
-            .block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            );
+            .block(block);
         f.render_widget(empty, area);
         return;
     }
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(border_style),
-        )
+        .block(block)
         .highlight_style(
             Style::default()
                 .bg(Color::Rgb(35, 55, 85))
@@ -1049,12 +1176,11 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
         )
         .highlight_symbol("> ");
 
-    let mut state = ListState::default();
-    state.select(Some(app.list_index));
-    f.render_stateful_widget(list, area, &mut state);
+    app.list_state.select(Some(app.list_index));
+    f.render_stateful_widget(list, area, &mut app.list_state);
 }
 
-fn draw_right_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_right_pane(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     if app.view_mode == ViewMode::Threads && app.thread_messages.len() > 1 {
         let desired_top = (app.thread_messages.len() as u16 + 2).clamp(5, 10);
         let split = Layout::default()
@@ -1062,13 +1188,17 @@ fn draw_right_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
             .constraints([Constraint::Length(desired_top), Constraint::Min(6)])
             .split(area);
         draw_thread_messages_pane(f, app, split[0]);
+        app.pane_areas.preview_pane = split[1];
         draw_preview_pane(f, app, split[1]);
     } else {
+        app.pane_areas.thread_msgs_pane = None;
+        app.pane_areas.thread_msgs_inner = None;
+        app.pane_areas.preview_pane = area;
         draw_preview_pane(f, app, area);
     }
 }
 
-fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     let is_focused = app.focus == FocusPane::ThreadMessages && app.input_mode == InputMode::Normal;
     let border_style = if is_focused {
         Style::default().fg(Color::Cyan)
@@ -1081,6 +1211,12 @@ fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
         app.thread_msg_index + 1,
         app.thread_messages.len()
     );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    app.pane_areas.thread_msgs_pane = Some(area);
+    app.pane_areas.thread_msgs_inner = Some(block.inner(area));
     let inner_w = area.width.saturating_sub(4) as usize;
 
     let items: Vec<ListItem<'_>> = app
@@ -1108,12 +1244,7 @@ fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(border_style),
-        )
+        .block(block)
         .highlight_style(
             Style::default()
                 .bg(Color::Rgb(35, 55, 85))
@@ -1121,9 +1252,8 @@ fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
         )
         .highlight_symbol("> ");
 
-    let mut state = ListState::default();
-    state.select(Some(app.thread_msg_index));
-    f.render_stateful_widget(list, area, &mut state);
+    app.thread_msg_state.select(Some(app.thread_msg_index));
+    f.render_stateful_widget(list, area, &mut app.thread_msg_state);
 }
 
 fn draw_preview_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1366,7 +1496,7 @@ fn draw_export_modal(f: &mut Frame<'_>, modal: &ExportModal) {
 }
 
 fn draw_help_modal(f: &mut Frame<'_>) {
-    let area = centered_rect(76, 23, f.area());
+    let area = centered_rect(76, 25, f.area());
     f.render_widget(Clear, area);
 
     let lines = vec![
@@ -1386,6 +1516,7 @@ fn draw_help_modal(f: &mut Frame<'_>) {
         Line::raw("  s                 Toggle sort order (Newest ↔ Oldest)"),
         Line::raw("  r                 Toggle raw RFC 5322 source view"),
         Line::raw("  o                 Open selected email in web browser (HTML + inline images)"),
+        Line::raw("  Mouse             Click pane/item/search bar · Scroll wheel · Shift+drag to copy"),
         Line::raw(""),
         Line::styled(
             "Exporting (.eml)",

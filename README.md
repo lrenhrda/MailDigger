@@ -45,6 +45,8 @@ Options:
 | `?` | Show help overlay |
 | `q` | Quit |
 
+**Mouse support:** Click any pane, thread, thread message, or the search bar to focus/select it, and use the scroll wheel over any pane to scroll. Hold `Shift` (or `Option` on macOS) while dragging to select and copy text from the terminal.
+
 ## Search Filters
 
 Combine free-text body/header search with Gmail-style filters:
