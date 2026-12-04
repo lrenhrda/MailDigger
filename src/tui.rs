@@ -19,7 +19,9 @@ use ratatui::widgets::{
     Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::browser::open_message_in_browser;
 use crate::export::{export_single_message, export_thread};
 use crate::index::{
     IndexPhase, IndexProgress, IndexStats, MailIndex, MessageSummary, SortOrder, ThreadSummary,
@@ -524,6 +526,23 @@ impl App {
                 self.show_raw = !self.show_raw;
                 self.preview_scroll = 0;
             }
+            KeyCode::Char('o') => {
+                if let Some((id, offset, length)) =
+                    self.selected_message().map(|m| (m.id, m.offset, m.length))
+                {
+                    match open_message_in_browser(&mut self.mbox_file, id, offset, length) {
+                        Ok(res) => {
+                            let kind = if res.used_html { "HTML" } else { "Plain Text" };
+                            self.set_status(format!("Opened in browser ({kind})"), false);
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Browser launch failed: {e}"), true);
+                        }
+                    }
+                } else {
+                    self.set_status("No email selected to open", true);
+                }
+            }
             KeyCode::Char('e') => self.open_export_modal(ExportScope::SingleMessage)?,
             KeyCode::Char('E') => self.open_export_modal(ExportScope::WholeThread)?,
             KeyCode::Char(']') | KeyCode::Char('n') => self.step_thread_message(1)?,
@@ -937,8 +956,8 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
             .iter()
             .map(|t| {
                 let badge = match t.matched_count {
-                    Some(mc) if t.message_count > 1 => format!("[{mc}/{}]", t.message_count),
-                    _ if t.message_count > 1 => format!("[{}]", t.message_count),
+                    Some(mc) if t.message_count > 1 => format!(" [{mc}/{}]", t.message_count),
+                    _ if t.message_count > 1 => format!(" [{}]", t.message_count),
                     _ => String::new(),
                 };
                 let att = if t.attachment_count > 0 {
@@ -947,29 +966,26 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
                     String::new()
                 };
                 let meta_prefix = format!("{} ", t.latest_date_str);
-                let suffix = format!(" {badge}{att}");
-                let max_part = inner_width
-                    .saturating_sub(meta_prefix.len() + suffix.len())
-                    .max(8);
-                let participants = truncate_str(&t.participants, max_part);
+                let fixed_w = meta_prefix.width() + badge.width() + att.width();
+                let max_part = inner_width.saturating_sub(fixed_w);
+                let participants = truncate_to_width(&t.participants, max_part);
 
-                let line1 = Line::from(vec![
-                    Span::styled(meta_prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(participants, Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        if badge.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {badge}")
-                        },
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(att, Style::default().fg(Color::Magenta)),
-                ]);
+                let line1 = fit_spans_to_width(
+                    vec![
+                        (meta_prefix, Style::default().fg(Color::DarkGray)),
+                        (participants, Style::default().fg(Color::Yellow)),
+                        (
+                            badge,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        (att, Style::default().fg(Color::Magenta)),
+                    ],
+                    inner_width,
+                );
                 let line2 = Line::from(vec![Span::styled(
-                    truncate_str(&t.subject, inner_width),
+                    truncate_to_width(&t.subject, inner_width),
                     Style::default().fg(Color::White),
                 )]);
                 ListItem::new(vec![line1, line2])
@@ -985,18 +1001,20 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
                     String::new()
                 };
                 let meta_prefix = format!("{} ", m.date_str);
-                let max_from = inner_width
-                    .saturating_sub(meta_prefix.len() + att.len())
-                    .max(8);
-                let from = truncate_str(&m.from_display, max_from);
+                let fixed_w = meta_prefix.width() + att.width();
+                let max_from = inner_width.saturating_sub(fixed_w);
+                let from = truncate_to_width(&m.from_display, max_from);
 
-                let line1 = Line::from(vec![
-                    Span::styled(meta_prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(from, Style::default().fg(Color::Yellow)),
-                    Span::styled(att, Style::default().fg(Color::Magenta)),
-                ]);
+                let line1 = fit_spans_to_width(
+                    vec![
+                        (meta_prefix, Style::default().fg(Color::DarkGray)),
+                        (from, Style::default().fg(Color::Yellow)),
+                        (att, Style::default().fg(Color::Magenta)),
+                    ],
+                    inner_width,
+                );
                 let line2 = Line::from(vec![Span::styled(
-                    truncate_str(&m.subject, inner_width),
+                    truncate_to_width(&m.subject, inner_width),
                     Style::default().fg(Color::White),
                 )]);
                 ListItem::new(vec![line1, line2])
@@ -1029,7 +1047,7 @@ fn draw_list_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
                 .bg(Color::Rgb(35, 55, 85))
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("▶ ");
+        .highlight_symbol("> ");
 
     let mut state = ListState::default();
     state.select(Some(app.list_index));
@@ -1076,13 +1094,16 @@ fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
                 String::new()
             };
             let prefix = format!("{:>2}. {}  ", idx + 1, m.date_str);
-            let avail = inner_w.saturating_sub(prefix.len() + att.len()).max(10);
-            let from = truncate_str(&m.from_display, avail);
-            ListItem::new(Line::from(vec![
-                Span::styled(prefix, Style::default().fg(Color::DarkGray)),
-                Span::styled(from, Style::default().fg(Color::White)),
-                Span::styled(att, Style::default().fg(Color::Magenta)),
-            ]))
+            let avail = inner_w.saturating_sub(prefix.width() + att.width());
+            let from = truncate_to_width(&m.from_display, avail);
+            ListItem::new(fit_spans_to_width(
+                vec![
+                    (prefix, Style::default().fg(Color::DarkGray)),
+                    (from, Style::default().fg(Color::White)),
+                    (att, Style::default().fg(Color::Magenta)),
+                ],
+                inner_w,
+            ))
         })
         .collect();
 
@@ -1098,7 +1119,7 @@ fn draw_thread_messages_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
                 .bg(Color::Rgb(35, 55, 85))
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("▸ ");
+        .highlight_symbol("> ");
 
     let mut state = ListState::default();
     state.select(Some(app.thread_msg_index));
@@ -1149,7 +1170,7 @@ fn draw_preview_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     if app.show_raw {
         for raw_line in email.raw_text.lines().take(2000) {
-            lines.push(Line::raw(raw_line.to_string()));
+            lines.push(Line::raw(sanitize_for_terminal(raw_line, false)));
         }
     } else {
         lines.push(header_line("Subject: ", &email.subject, Color::White, true));
@@ -1188,12 +1209,13 @@ fn draw_preview_pane(f: &mut Frame<'_>, app: &App, area: Rect) {
             ));
         } else {
             for body_line in email.body_text.lines() {
-                let style = if body_line.trim_start().starts_with('>') {
+                let clean = sanitize_for_terminal(body_line, false);
+                let style = if clean.trim_start().starts_with('>') {
                     Style::default().fg(Color::DarkGray)
                 } else {
                     Style::default().fg(Color::White)
                 };
-                lines.push(Line::styled(body_line.to_string(), style));
+                lines.push(Line::styled(clean, style));
             }
         }
     }
@@ -1217,7 +1239,7 @@ fn header_line<'a>(label: &'a str, val: &str, color: Color, bold: bool) -> Line<
     }
     Line::from(vec![
         Span::styled(label, Style::default().fg(Color::DarkGray)),
-        Span::styled(val.to_string(), style),
+        Span::styled(sanitize_for_terminal(val, true), style),
     ])
 }
 
@@ -1240,7 +1262,7 @@ fn draw_status_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
         }
     }
 
-    let hints = " [/] Search  [Tab] Pane  [j/k] Move  [m] Threads/Msgs  [e] Export Email  [E] Export Thread  [r] Raw  [s] Sort  [?] Help  [q] Quit";
+    let hints = " [/] Search  [Tab] Pane  [m] Threads/Msgs  [o] Browser  [e] Export  [E] Thread  [r] Raw  [s] Sort  [?] Help  [q] Quit";
     f.render_widget(
         Paragraph::new(hints).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
         area,
@@ -1272,7 +1294,7 @@ fn draw_export_modal(f: &mut Frame<'_>, modal: &ExportModal) {
         Line::from(vec![
             Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                truncate_str(&modal.target_label, inner.width.saturating_sub(10) as usize),
+                truncate_to_width(&modal.target_label, inner.width.saturating_sub(10) as usize),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -1344,7 +1366,7 @@ fn draw_export_modal(f: &mut Frame<'_>, modal: &ExportModal) {
 }
 
 fn draw_help_modal(f: &mut Frame<'_>) {
-    let area = centered_rect(76, 22, f.area());
+    let area = centered_rect(76, 23, f.area());
     f.render_widget(Clear, area);
 
     let lines = vec![
@@ -1363,6 +1385,7 @@ fn draw_help_modal(f: &mut Frame<'_>) {
         Line::raw("  m                 Toggle Threads view vs Flat Messages view"),
         Line::raw("  s                 Toggle sort order (Newest ↔ Oldest)"),
         Line::raw("  r                 Toggle raw RFC 5322 source view"),
+        Line::raw("  o                 Open selected email in web browser (HTML + inline images)"),
         Line::raw(""),
         Line::styled(
             "Exporting (.eml)",
@@ -1424,17 +1447,143 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
         .split(v[1])[1]
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+/// Strips control characters, ANSI escape sequences, tabs, variation selectors, ZWJ,
+/// and invisible preheader padding characters so rendered cell widths match terminal cursors.
+fn sanitize_for_terminal(s: &str, single_line: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut last_was_space = false;
+
+    while let Some(ch) = chars.next() {
+        // Strip ANSI CSI/ESC sequences if present in raw email payloads
+        if ch == '\x1b' {
+            if let Some(&next) = chars.peek() {
+                if next == '[' {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if ch == '\t' {
+            if single_line {
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            } else {
+                out.push_str("    ");
+                last_was_space = false;
+            }
+            continue;
+        }
+
+        if single_line && (ch == '\r' || ch == '\n') {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+
+        if ch.is_control() || is_width_hazardous_invisible(ch) {
+            continue;
+        }
+
+        if single_line && ch == ' ' {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+
+        out.push(ch);
+        last_was_space = false;
+    }
+
+    if single_line {
+        out.trim().to_string()
+    } else {
+        out
+    }
+}
+
+fn is_width_hazardous_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'                  // Soft hyphen
+        | '\u{034F}'                // Combining grapheme joiner (common email preheader padding)
+        | '\u{061C}'                // Arabic letter mark
+        | '\u{115F}'..='\u{1160}'   // Hangul fillers
+        | '\u{17B4}'..='\u{17B5}'   // Khmer inherent vowels
+        | '\u{180E}'                // Mongolian vowel separator
+        | '\u{200B}'..='\u{200F}'   // Zero-width space, ZWNJ, ZWJ, LRM, RLM
+        | '\u{202A}'..='\u{202E}'   // Bidi overrides
+        | '\u{2060}'..='\u{206F}'   // Word joiner, invisible operators
+        | '\u{20E3}'                // Combining enclosing keycap
+        | '\u{FE00}'..='\u{FE0F}'   // Variation selectors (VS1..VS16, prevent 1->2 col emoji drift)
+        | '\u{FEFF}'                // BOM / zero-width no-break space
+        | '\u{1F3FB}'..='\u{1F3FF}' // Emoji skin-tone modifiers (prevent 4->2 col width drift)
+        | '\u{E0100}'..='\u{E01EF}' // Variation selectors supplement
+    )
+}
+
+/// Truncates `s` cleanly to at most `max_width` terminal display columns (accounting for
+/// wide Unicode/CJK/emoji characters) after sanitizing hazardous terminal characters.
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
+    let clean = sanitize_for_terminal(s, true);
+    if clean.width() <= max_width {
+        return clean;
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_width == 1 {
+        return "…".to_string();
+    }
+
+    let budget = max_width - 1; // Reserve 1 column for '…'
+    let mut out = String::with_capacity(clean.len());
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
     out.push('…');
     out
+}
+
+/// Builds a `Line` from `(text, style)` segments guaranteed never to exceed `max_width` columns.
+fn fit_spans_to_width(segments: Vec<(String, Style)>, max_width: usize) -> Line<'static> {
+    let mut spans = Vec::with_capacity(segments.len());
+    let mut remaining = max_width;
+    for (text, style) in segments {
+        if remaining == 0 || text.is_empty() {
+            continue;
+        }
+        let clean = sanitize_for_terminal(&text, false);
+        let w = clean.width();
+        if w <= remaining {
+            remaining -= w;
+            spans.push(Span::styled(clean, style));
+        } else {
+            let truncated = truncate_to_width(&clean, remaining);
+            remaining = remaining.saturating_sub(truncated.width());
+            spans.push(Span::styled(truncated, style));
+        }
+    }
+    Line::from(spans)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -1476,4 +1625,51 @@ pub fn format_count(n: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_by_display_width_for_wide_unicode() {
+        // Each CJK char is 2 columns wide; max_width=7 should fit at most 3 chars (6 cols) + '…' (1 col) = 7
+        let out = truncate_to_width("東京大阪京都", 7);
+        assert!(out.width() <= 7);
+        assert_eq!(out, "東京大…");
+
+        // Emojis (width 2 each) should never exceed max_width
+        let out2 = truncate_to_width("🎉🔥📧 Alert: Project Launch", 10);
+        assert!(out2.width() <= 10);
+    }
+
+    #[test]
+    fn sanitizes_hazardous_terminal_chars() {
+        let dirty = "Hi\u{034F}\u{200B}\u{200C}\u{00AD}\t⚠️\u{FE0F}👍🏽\x1b[31mRed\x1b[0m\r\nNext";
+        let clean = sanitize_for_terminal(dirty, true);
+        assert!(!clean.contains('\t'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\u{034F}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\u{FE0F}'));
+        assert!(!clean.contains('\u{1F3FD}'));
+        assert!(clean.contains("Red"));
+    }
+
+    #[test]
+    fn fit_spans_never_exceeds_narrow_pane_width() {
+        let line = fit_spans_to_width(
+            vec![
+                ("2024-01-15 09:00 ".into(), Style::default()),
+                ("Very Long Participant Name".into(), Style::default()),
+                (" [12]".into(), Style::default()),
+                (" [A:3]".into(), Style::default()),
+            ],
+            22,
+        );
+        let total_w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+        assert!(total_w <= 22);
+    }
 }

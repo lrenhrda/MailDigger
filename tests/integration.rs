@@ -2,10 +2,12 @@ use std::fs;
 use std::sync::Arc;
 
 use mail_parser::{MessageParser, MimeHeaders};
+use maildigger::browser::build_browser_html;
 use maildigger::export::{export_single_message, export_thread};
 use maildigger::index::{
     IndexProgress, MailIndex, SortOrder, build_index, default_index_path, is_index_valid,
 };
+use maildigger::mbox::read_message_raw;
 use maildigger::search::{query_messages, query_threads};
 use tempfile::TempDir;
 
@@ -216,4 +218,14 @@ fn end_to_end_index_thread_search_and_export() {
     let single_res = export_single_message(&mbox_path, &budget_msgs[2], &export_dir).unwrap();
     assert_eq!(single_res.files_written.len(), 1);
     assert!(single_res.files_written[0].exists());
+
+    // Verify browser HTML rendering for the HTML-only Gmail flight message
+    let mut mbox_file = fs::File::open(&mbox_path).unwrap();
+    let raw_flight =
+        read_message_raw(&mut mbox_file, travel[0].offset, travel[0].length).unwrap();
+    let (browser_doc, used_html) = build_browser_html(&raw_flight);
+    assert!(used_html);
+    assert!(browser_doc.contains("Flight Confirmation #ZX99"));
+    assert!(browser_doc.contains("Boarding Pass"));
+    assert!(browser_doc.contains("sandbox=\"allow-popups allow-popups-to-escape-sandbox\""));
 }

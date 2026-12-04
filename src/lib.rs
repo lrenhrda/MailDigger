@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod export;
 pub mod html;
 pub mod index;

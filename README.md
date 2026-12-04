@@ -39,6 +39,7 @@ Options:
 | `m` | Toggle **Threads** view vs **Flat Messages** view |
 | `s` | Toggle sort order (Newest ↔ Oldest) |
 | `r` | Toggle raw RFC 5322 source view in preview pane |
+| `o` | Open selected email in your web browser (sandboxed HTML with inline `cid:` images, or clean plain text) |
 | `e` | Export selected email as `.eml` |
 | `E` (`Shift+e`) | Export entire selected thread as numbered `.eml` files |
 | `?` | Show help overlay |
